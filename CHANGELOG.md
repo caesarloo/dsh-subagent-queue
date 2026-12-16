@@ -1,5 +1,31 @@
 # CHANGELOG
 
+## [0.2.0] — 2026-12-16
+
+**把 inactive 团队成员的 `send_message` 唤醒纳入同一条 FIFO 排队闸门（新增能力 → minor）。**
+
+- 背景：此前 README 已知边界第 8 条记「团队唤醒由团队层直接起进程、不经过 `tools/execute`，插件只能
+  告警」。现行 DSH 0.3.0-rc.2 源码里，`dsh-tool-subagent-control` 的 `send_message` 仍是标准工具，
+  `tools/execute` 能看到；其工具体调用 `subagents.sendMessage()` → 冷恢复 `materialize()` →
+  `rootPool(root).reserve(maxActiveSubagents())`。因此这条路径现在可以在插件里拦截并排队。
+- 新增配置 `resumeTools`（默认 `['send_message']`；空数组关闭）。工具命中时调用宿主的公开服务：
+  `resolveName(sender, args.agent, signal)` → `rootOf(sender)` → `listDescendants(root.id)`，读取目标的真实
+  `activity`。仅当目标是 `inactive` 的后代时才以 `delegate` 身份申请名额，与 `subagent`／`subagent_fork`
+  共用 FIFO、容量、`nestedPolicy` 与超时；发给 `running` 目标或 `lead` 直接放行，不占新名额、不阻塞 steer。
+- 目标判定整段在 try/catch 内，服务不可用／解析失败／不在后代列表里都 fail-open 直通，由原工具返回
+  成功或原始错误；调度器仍在 `tools/execute` dispatcher 阶段等待，不会回到 `pre-execute` 的自锁路线。
+- 更新 `subagent/start` 超容量告警：模型工具的 `send_message` 唤醒已覆盖，`over=N` 改为兜底检查非工具通道
+  （浏览器／Remote 直接 `subagents.prompt`／`deliverPrompt`）或生命周期事件漏配对。
+- 修正 README「已知边界」第 9 条：DSH 0.3.0-rc.2 里 Team 已由 subagent runtime 统一管理，不存在旧的
+  团队注册表占槽。`dsh-subagent/src/manager.ts`：`materialize()` 的启动失败 `catch` 调 `releaseSlot()`；
+  `rollbackUnpublished()` 的 `finally` 调 `releaseSlot()`；`finishDisposal()` 无论正常结束还是失败结束都调
+  `releaseSlot()`；`startLocal()`／`startExternal()` 在 `finally` 释放名字预留。故旧待办「创建失败的队友
+  永久占注册槽」在现行宿主的这条实现里已不成立，本插件无待修项。
+- 验证：`npm test` 通过，测试由 44 → **50 例**（调度核心 17＋插件层 32＋真实 ToolRuntime 时序 1），新增 6 个
+  插件层用例：inactive 满池排队、running 直通、lead 直通、`resumeTools: []` 关闭、服务异常 fail-open、
+  嵌套 inactive 唤醒遵守 `nestedPolicy=deny`。
+- 版本号 0.1.7 → 0.2.0（新增一整个能力＝唤醒路径准入，minor）。
+
 ## [0.1.7] — 2026-12-13
 
 补 `engines.dsh` 声明，修 0.3.0 线被拒载（无业务行为变更）。

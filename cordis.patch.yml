@@ -9,6 +9,7 @@
       #   capacity: 0
       #   fallbackCapacity: 8
       #   watchTools: [subagent, subagent_fork]
+      #   resumeTools: [send_message] # 只对 inactive 后代的唤醒排队；[] 关闭
       #   workflowTools: [workflow]
       #   workflowConcurrency: 1
       #   nestedPolicy: deny          # deny = 嵌套委派满则立即拒绝（防死锁）；queue = 照常排队

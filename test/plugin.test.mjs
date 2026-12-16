@@ -225,7 +225,7 @@ test('subagent/start|end 事件驱动状态工具里的活跃计数', async () =
   assert.match(status.summary, /active=0/)
 })
 
-test('活跃数超过容量时告警并在状态里给出 over（团队唤醒路径的可见性，2026-11-19）', async () => {
+test('活跃数超过容量时告警并在状态里给出 over（未经闸门的 spawn 兜底可见性）', async () => {
   const { ctx, listeners, logs, tools } = fakeCtx()
   apply(ctx, BASE) // capacity=1
   const statusTool = tools.find((tool) => tool.name === 'subagent_queue_status')
@@ -381,6 +381,134 @@ test('nestedPolicy=queue 时嵌套委派仍排队（显式选择可回退）', a
   await sleep(25)
   assert.equal(counter.calls, 1)
   await pending
+})
+
+// ---------------- 团队成员唤醒（send_message 冷恢复） ----------------
+
+function fakeSubagents({ rootId = 'root-1', targetId = 'child-1', activity = 'inactive', fail = false } = {}) {
+  const calls = { rootOf: 0, resolveName: [], listDescendants: [] }
+  return {
+    calls,
+    rootOf: (agent) => {
+      calls.rootOf += 1
+      return { id: rootId, agent }
+    },
+    resolveName: async (_agent, name, _signal) => {
+      calls.resolveName.push(name)
+      if (fail) throw new Error('resolveName boom')
+      return name === 'lead' ? rootId : targetId
+    },
+    listDescendants: async (root, _signal) => {
+      calls.listDescendants.push(root)
+      if (fail) throw new Error('listDescendants boom')
+      return [
+        { id: 'other', kind: 'child', activity: 'running' },
+        { id: targetId, kind: 'child', activity },
+      ]
+    },
+  }
+}
+
+const queueRootAgent = { id: 'root-agent' }
+
+function sendMessageExec(callId, target = 'worker', sender = queueRootAgent) {
+  return {
+    ...execLike(callId, undefined, 'send_message', sender),
+    arguments: { agent: target, message: 'wake up and continue' },
+  }
+}
+
+test('send_message 给 inactive 后代：满池时排队，名额释放后才调用 next（0.2.0）', async () => {
+  const subagents = fakeSubagents({ activity: 'inactive' })
+  const { ctx, listeners } = fakeCtx({ subagents })
+  apply(ctx, BASE) // capacity=1
+  const handler = listeners.get('tools/execute')
+  assert.equal((await handler(execLike('c1'), allowNext({ calls: 0 }))).isError, false)
+
+  const counter = { calls: 0 }
+  const pending = handler(sendMessageExec('m1'), allowNext(counter))
+  await sleep(30)
+  assert.equal(counter.calls, 0, '满池时不能放行对 inactive 成员的唤醒')
+  assert.deepEqual(subagents.calls.resolveName, ['worker'])
+  assert.deepEqual(subagents.calls.listDescendants, ['root-1'])
+
+  listeners.get('tools/result')({ callId: 'c1' }, { isError: false })
+  await sleep(35)
+  assert.equal(counter.calls, 1, '名额释放后应放行一次')
+  await pending
+  listeners.get('tools/result')({ callId: 'm1' }, { isError: false })
+})
+
+test('send_message 给 running 后代：满池也直通（不排运行中成员的消息）', async () => {
+  const subagents = fakeSubagents({ activity: 'running' })
+  const { ctx, listeners } = fakeCtx({ subagents })
+  apply(ctx, BASE) // capacity=1
+  const handler = listeners.get('tools/execute')
+  await handler(execLike('c1'), allowNext({ calls: 0 }))
+
+  const counter = { calls: 0 }
+  const result = await handler(sendMessageExec('m1'), allowNext(counter))
+  assert.equal(counter.calls, 1)
+  assert.equal(result.isError, false)
+  assert.deepEqual(subagents.calls.listDescendants, ['root-1'], '用 listDescendants 的 activity 判断，而不是按工具名一刀切')
+})
+
+test('send_message 给 lead／根代理：直接放行', async () => {
+  const subagents = fakeSubagents({ activity: 'inactive' })
+  const { ctx, listeners } = fakeCtx({ subagents })
+  apply(ctx, BASE) // capacity=1
+  const handler = listeners.get('tools/execute')
+  await handler(execLike('c1'), allowNext({ calls: 0 }))
+
+  const counter = { calls: 0 }
+  await handler(sendMessageExec('m1', 'lead'), allowNext(counter))
+  assert.equal(counter.calls, 1)
+  assert.equal(subagents.calls.listDescendants.length, 0, '根代理不是冷恢复目标，不必列举后代')
+})
+
+test('resumeTools=[] 可显式关闭唤醒排队；默认包含 send_message', async () => {
+  assert.deepEqual(normalizeConfig({}).resumeTools, ['send_message'])
+  assert.deepEqual(normalizeConfig({ resumeTools: [] }).resumeTools, [])
+  assert.deepEqual(normalizeConfig({ resumeTools: ['wake_agent'] }).resumeTools, ['wake_agent'])
+
+  const subagents = fakeSubagents({ activity: 'inactive' })
+  const { ctx, listeners } = fakeCtx({ subagents })
+  apply(ctx, { ...BASE, resumeTools: [] })
+  const handler = listeners.get('tools/execute')
+  await handler(execLike('c1'), allowNext({ calls: 0 }))
+  const counter = { calls: 0 }
+  await handler(sendMessageExec('m1'), allowNext(counter))
+  assert.equal(counter.calls, 1, '关闭后 send_message 不应进入队列')
+  assert.equal(subagents.calls.resolveName.length, 0)
+})
+
+test('目标判定异常时 fail-open 直通，next 仍只调用一次', async () => {
+  const subagents = fakeSubagents({ fail: true })
+  const { ctx, listeners, logs } = fakeCtx({ subagents })
+  apply(ctx, BASE) // capacity=1
+  const handler = listeners.get('tools/execute')
+  await handler(execLike('c1'), allowNext({ calls: 0 }))
+
+  const counter = { calls: 0 }
+  const result = await handler(sendMessageExec('m1'), allowNext(counter))
+  assert.equal(counter.calls, 1, '服务读取失败不能让正常消息被卡住')
+  assert.equal(result.isError, false)
+  assert.ok(logs.some(([level, message]) => level === 'debug' && message.includes('唤醒目标判定失败')))
+})
+
+test('嵌套子代理 send_message 唤醒 inactive 成员也遵守 nestedPolicy=deny（不排队）', async () => {
+  const subagents = fakeSubagents({ activity: 'inactive' })
+  const { ctx, listeners } = fakeCtx({ subagents })
+  apply(ctx, BASE) // capacity=1, nestedPolicy=deny
+  const handler = listeners.get('tools/execute')
+  await handler(execLike('c1'), allowNext({ calls: 0 }))
+
+  const counter = { calls: 0 }
+  await expectRejected(
+    () => handler(sendMessageExec('m1', 'worker', nestedAgent), allowNext(counter)),
+    counter,
+    /嵌套委派/,
+  )
 })
 
 // ---------------- 委派深度（本地实现） ----------------

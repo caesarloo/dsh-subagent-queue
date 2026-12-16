@@ -39,6 +39,10 @@ export const Config = z.object({
   capacity: z.natural().default(0).description('并发名额；0 = 自动读 subagents 服务的 maxActiveSubagents。'),
   fallbackCapacity: z.natural().default(8).description('自动读取失败时使用的保守名额（DSH 默认 8）。'),
   watchTools: z.array(z.string()).default(['subagent', 'subagent_fork']).description('按单槽处理的委派工具名。'),
+  resumeTools: z
+    .array(z.string())
+    .default(['send_message'])
+    .description('可能唤醒 inactive 子代理的工具名：仅当目标确认为 inactive 后代时按单槽排队；发给运行中成员不排队。空数组关闭。'),
   workflowTools: z.array(z.string()).default(['workflow']).description('按独占处理的扇出工具名。'),
   workflowConcurrency: z.natural().default(1).description('允许同时运行的 workflow 数。'),
   nestedPolicy: z
@@ -65,6 +69,7 @@ export interface ResolvedConfig {
   capacity: number
   fallbackCapacity: number
   watchTools: string[]
+  resumeTools: string[]
   workflowTools: string[]
   workflowConcurrency: number
   nestedPolicy: 'deny' | 'queue'
@@ -79,6 +84,7 @@ export interface ResolvedConfig {
 }
 
 const DEFAULT_WATCH = ['subagent', 'subagent_fork']
+const DEFAULT_RESUME = ['send_message']
 const DEFAULT_WORKFLOW = ['workflow']
 
 /** 宽松 exec 视图：只读我们需要的字段，避免把核心类型耦合进运行期。 */
@@ -123,11 +129,17 @@ export function normalizeConfig(raw: unknown): ResolvedConfig {
     const items = value.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
     return items.length > 0 ? items : fallback
   }
+  // 空数组是显式关闭：不回落默认值。
+  const optionalList = (value: unknown, fallback: string[]): string[] =>
+    Array.isArray(value)
+      ? value.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+      : fallback
   return {
     enabled: input.enabled === undefined ? true : input.enabled !== false,
     capacity: num(input.capacity, 0),
     fallbackCapacity: num(input.fallbackCapacity, 8, 1),
     watchTools: list(input.watchTools, DEFAULT_WATCH),
+    resumeTools: optionalList(input.resumeTools, DEFAULT_RESUME),
     workflowTools: list(input.workflowTools, DEFAULT_WORKFLOW),
     workflowConcurrency: num(input.workflowConcurrency, 1, 1),
     nestedPolicy: input.nestedPolicy === 'queue' ? 'queue' : 'deny',
@@ -187,6 +199,61 @@ export function extractCallId(args: readonly unknown[]): string | undefined {
   if (first === null || typeof first !== 'object') return undefined
   const callId = (first as Record<string, unknown>).callId
   return typeof callId === 'string' && callId.length > 0 ? callId : undefined
+}
+
+interface SubagentServiceLike {
+  rootOf?: (caller: unknown) => unknown
+  resolveName?: (caller: unknown, name: string, signal: AbortSignal) => Promise<unknown> | unknown
+  listDescendants?: (rootSessionId: string, signal?: AbortSignal) => Promise<unknown> | unknown
+}
+
+export interface InactiveResumeTarget {
+  targetId: string
+  rootId: string
+  targetName: string
+}
+
+/**
+ * 判断一次 `send_message` 是否会把 inactive 的后代重新唤醒。
+ *
+ * 现行宿主里给 inactive 队友发消息仍走标准 `send_message` 工具 → `subagents.sendMessage`
+ * → 冷恢复，因此会经过 `tools/execute`。本函数只读公开的 `subagents` 服务：
+ * `resolveName` 解出目标、`listDescendants` 看真实 `activity`。目标在运行、目标是根代理、
+ * 无法确认或服务不可用时都返回 undefined（直通，由工具自身处理）；
+ * 只有确定为 inactive 后代时才纳入排队闸门。
+ */
+export async function findInactiveResumeTarget(
+  ctx: PluginContextLike,
+  exec: ExecutionLike | undefined,
+): Promise<InactiveResumeTarget | undefined> {
+  if (exec === undefined || exec.agent === null || typeof exec.agent !== 'object') return undefined
+  const input = exec.arguments
+  if (input === null || typeof input !== 'object') return undefined
+  const targetName = (input as { agent?: unknown }).agent
+  if (typeof targetName !== 'string' || targetName.trim().length === 0) return undefined
+  let service: SubagentServiceLike | undefined
+  try {
+    service = ctx.get?.('subagents') as SubagentServiceLike | undefined
+  } catch {
+    return undefined
+  }
+  if (
+    service === undefined ||
+    typeof service.rootOf !== 'function' ||
+    typeof service.resolveName !== 'function' ||
+    typeof service.listDescendants !== 'function'
+  ) return undefined
+  const root = service.rootOf(exec.agent) as { id?: unknown } | undefined
+  if (root === null || root === undefined || typeof root.id !== 'string' || root.id.length === 0) return undefined
+  const signal = exec.signal ?? new AbortController().signal
+  const resolved = await service.resolveName(exec.agent, targetName, signal)
+  if (typeof resolved !== 'string' || resolved.length === 0 || resolved === root.id) return undefined
+  const descendants = await service.listDescendants(root.id, signal)
+  if (!Array.isArray(descendants)) return undefined
+  const target = descendants.find((entry): entry is { id?: unknown; kind?: unknown; activity?: unknown } =>
+    entry !== null && typeof entry === 'object' && (entry as { id?: unknown }).id === resolved)
+  if (target === undefined || target.kind !== 'child' || target.activity !== 'inactive') return undefined
+  return { targetId: resolved, rootId: root.id, targetName }
 }
 
 /**
@@ -290,7 +357,22 @@ export function apply(ctx: Context, rawConfig: unknown = {}): void {
       throw new Error('subagent-queue: tools/execute listener 缺少 next()（宿主契约可能已变化）')
     }
     const toolName = typeof exec?.name === 'string' ? exec.name : ''
-    const kind = config.enabled ? classify(toolName) : undefined
+    let kind = config.enabled ? classify(toolName) : undefined
+    if (kind === undefined && config.enabled && config.resumeTools.includes(toolName)) {
+      // 新增（0.2.0）：给 inactive 团队成员发消息＝冷恢复一个子代理，会消耗同一名额池。
+      // 此判断必须 fail-open：读服务失败时让 next() 自己处理（放行或由宿主报错）。
+      try {
+        const target = await findInactiveResumeTarget(pluginCtx, exec)
+        if (target !== undefined) {
+          kind = 'delegate'
+          logger?.debug?.(
+            `[subagent-queue] ${toolName} 目标是 inactive 子代理 ${target.targetId}，纳入单槽队列`,
+          )
+        }
+      } catch (error) {
+        logger?.debug?.(`[subagent-queue] ${toolName} 唤醒目标判定失败，已放行：${renderError(error)}`)
+      }
+    }
     if (kind === undefined) return await next()
 
     const depth = resolveDelegationDepth(exec?.agent)
@@ -375,10 +457,9 @@ export function apply(ctx: Context, rawConfig: unknown = {}): void {
       return
     }
     scheduler.recordChildStart(runId)
-    // 可见性（2026-11-19）：团队成员唤醒等**不经过 tools/execute** 的 spawn 路径同样会发
-    // subagent/start、也计入 activeChildren，但本闸门放行不到它 ⇒ 活跃数可能超过容量。
-    // 这类 spawn 走的是团队层硬闸（插件没有拦截缝，见 README「已知边界」），所以这里只告警、
-    // 不干预；告警每 60 秒最多一条，避免刷屏。
+    // 可见性兜底：现行宿主里 inactive 成员唤醒走标准 send_message 工具，已经由本插件排队；
+    // 但仍可能存在不经 tools/execute 的宿主侧冷恢复（浏览器/Remote 直接 prompt），或生命周期
+    // 事件漏配对。此时 activeChildren 会超过容量，插件只能告警、不干预；每 60 秒最多一条。
     const snap = scheduler.snapshot()
     if (snap.activeChildren.length > snap.capacity) {
       const now = Date.now()
@@ -386,8 +467,8 @@ export function apply(ctx: Context, rawConfig: unknown = {}): void {
         lastOverCapacityWarnAt = now
         logger?.warn?.(
           `[subagent-queue] 活跃子代理 ${snap.activeChildren.length} 超过容量 ${snap.capacity}(${snap.capacitySource})：` +
-            '存在未经本插件放行的 spawn——常见来源是「给 inactive 团队成员发消息」在团队层直接起子进程，' +
-            '本插件拦不到那一路（只能告警，不能排队）。',
+            '存在未经本插件放行的 spawn——模型工具的 send_message 唤醒已覆盖；' +
+            '请检查浏览器/Remote 直接唤醒等非工具通道，或生命周期事件是否漏配对。',
         )
       }
     }

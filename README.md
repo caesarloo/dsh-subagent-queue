@@ -48,6 +48,19 @@ subagent/start … subagent/end  归还名额 → 放行下一个等待者
 `workflow` 例外：它会一次扇出多个子代理，无法从外部按槽计数，因此按
 `workflowConcurrency`（默认 1）**独占**——运行期间不再放行任何其它委派。
 
+### 唤醒 inactive 团队成员（0.2.0 起）
+
+给 inactive 的队友或 continuable 子代理发 `send_message` 会让宿主冷恢复它、消耗同一棵树的子代理名额。
+现行 DSH（0.3.0-rc.2 源码实测）里这条路径仍是标准 `send_message` 工具 → `tools/execute` → `subagents.sendMessage`，
+所以能在这里排队。插件在 `resumeTools`（默认 `['send_message']`）命中时，用宿主公开的 `subagents`
+服务做三件事：`resolveName(sender, args.agent, signal)` 解出目标 → `rootOf(sender)` 找树根 →
+`listDescendants(root.id)` 读目标的真实 `activity`。
+
+- **目标是 `inactive` 的后代**：按单槽 `delegate` 申请名额，与 `subagent`／`subagent_fork` 共用同一个
+  FIFO 队列、容量、`nestedPolicy` 与超时规则；正在运行的目标与无法确认的目标不排队。
+- **目标正在运行（`running`）或目标是根代理**：直接放行，不占新名额、也不推迟对运行中成员的 steer。
+- **服务读不到、名字解析失败、目标不在列表里**：fail-open 直通，由 `send_message` 自己返回成功或原始错误。
+
 ### 嵌套委派与死锁防护
 
 子代理自己也能委派（Host `maxDepth > 1` 时）。这类**嵌套委派不排队**：
@@ -115,6 +128,7 @@ patch 层的 `config` 热生效；插件**代码**改动不会热重载，需要
 | `capacity` | `0` | 0 = 自动读 `subagents.maxActiveSubagents` |
 | `fallbackCapacity` | `8` | 自动读取失败时的保守名额 |
 | `watchTools` | `[subagent, subagent_fork]` | 按单槽排队处理的工具名 |
+| `resumeTools` | `[send_message]` | 可能冷恢复 inactive 子代理的工具名；只在目标确认为 inactive 后代时按单槽排队（空数组关闭） |
 | `workflowTools` | `[workflow]` | 按独占处理的工具名 |
 | `workflowConcurrency` | `1` | 允许同时运行的 workflow 数 |
 | `nestedPolicy` | `deny` | 嵌套委派（depth>0）无空位时：`deny` 立即拒绝不排队（防死锁）／`queue` 照常排队（有死锁风险） |
@@ -138,7 +152,8 @@ capacity=8(subagents.config) active=2 pending=0 workflow=0 queued=1 over=0
 每次调用都会先重读宿主 `subagents` 服务的 `maxActiveSubagents`，不会停留在启动时的 fallback 值；
 插件启动后 1.5 秒还会延迟重读一次（覆盖「未发起委派就直接查状态」的场景）。
 
-`over = max(0, active - capacity)`：大于 0 说明有**未经本插件放行**的 spawn（典型＝团队成员唤醒），
+`over = max(0, active - capacity)`：大于 0 说明有**未经本插件放行**的 spawn。0.2.0 起模型工具的
+`send_message` 唤醒已覆盖；仍出现的话检查非工具通道（浏览器／Remote 直接唤醒）或生命周期漏配对，
 见「已知边界」第 8 条。
 
 以及完整快照（队列成员、等待时长、活跃子代理运行时长、累计计数、最近 60 条事件）。
@@ -155,17 +170,17 @@ capacity=8(subagents.config) active=2 pending=0 workflow=0 queued=1 over=0
 5. **外部 provider 的子代理**同样会发 `subagent/start|end`，纳入计数；若某后端不发
    生命周期事件，只能按 `pending`（工具调用期间）计数——检测到漂移会告警；丢失 `end` 的
    子代理会按 `childStaleTtlMs`（默认 6 小时）强制回收名额。
-6. **工具名按精确匹配**：宿主把 subagent 工具改成别名时，需同步修改 `watchTools` /
+6. **工具名按精确匹配**：宿主把 subagent 工具改成别名时，需同步修改 `watchTools` / `resumeTools` /
    `workflowTools`，否则闸门会静默不生效（启动日志会打印当前生效名单）。
 7. **不修改工具参数**（拦截缝明确禁止改写 `exec.arguments`），也不做审批交互——排队是
    时间维度的等待，不是权限判定。
-8. **团队成员唤醒这一路拦不到（2026-11-19 补记）**：给 inactive 队友发消息会由**团队层**直接起
-   一次性子进程并撞团队硬闸（`subagent limit reached`），不经过 `tools/execute`，所以本插件既
-   排不了队、也拒绝不了。现行处理＝**只做可见性**：活跃数超过容量时打出一条告警（每 60 秒最多
-   一条），状态工具摘要里多一个 `over=N` 字段、JSON 里有 `overCapacity` 布尔值。要真正覆盖这一路，
-   需要引擎在团队层留拦截缝（服务方法包装或事件 hook），属引擎侧改动，不在插件能力范围内。
-9. **创建失败的团队成员的注册槽不会自动回收**：那是团队注册表的状态，插件读不到、也删不掉；
-   现状只能靠重启该类成员或由引擎侧清理。
+8. **非工具通道仍覆盖不到（0.2.0 更新）**：模型调用给 inactive 成员发 `send_message` 已经纳入排队；
+   但宿主浏览器／Remote 直接调用 `subagents.prompt`／`deliverPrompt` 做冷恢复时不经过 `tools/execute`，
+   本插件仍拦不到；另有非模型通道或生命周期事件漏配对时，`over=N` 告警与 `overCapacity` 仍作为兜底可见性。
+9. **「创建失败的队友永久占注册槽」是旧版团队注册表的边界，DSH 0.3.0-rc.2 已不适用**：当前 Team 不维护
+   第二套成员注册表；`dsh-subagent` 的 `materialize()` 在启动失败时 `catch` 里释放名额、`rollbackUnpublished()`
+   在 `finally` 释放名额，`finishDisposal()` 在自然结束和失败结束都调用 `releaseSlot()`，名字预留也在
+   `startLocal()`／`startExternal()` 的 `finally` 释放。本插件不再把它列为待解决边界；旧版可能影响仅限历史记录。
 
 ## 与同类插件的关系（2026-11-02 同类检索）
 
