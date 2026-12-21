@@ -1,5 +1,12 @@
 # CHANGELOG
 
+## [0.2.1] — 2026-12-21
+
+**补插件目录的中英文显示元数据（patch）。**
+
+- 新增 `locale/zh.json` 与 `locale/en.json` 的 `meta.title`、`meta.description`，并在 `package.json` 的 `exports` 与 `files` 中导出、打包：DSH 插件目录在中文界面显示「子代理排队」，英文界面显示 "Subagent queue"，不再显示包名。
+- 仅影响插件目录与设置里的显示名称和说明；排队行为、配置项与工具名不变。版本号 0.2.0 → 0.2.1（显示元数据补充，patch）。
+
 ## [0.2.0] — 2026-12-16
 
 **把 inactive 团队成员的 `send_message` 唤醒纳入同一条 FIFO 排队闸门（新增能力 → minor）。**

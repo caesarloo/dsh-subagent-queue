@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Subagent queue",
+    "description": "Queues subagent delegations that exceed the concurrency limit in a FIFO queue at tool dispatch and runs them as slots free up, instead of failing the batch."
+  }
+}
