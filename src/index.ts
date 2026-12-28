@@ -43,8 +43,8 @@ export const Config = z.object({
     .array(z.string())
     .default(['send_message'])
     .description('可能唤醒 inactive 子代理的工具名：仅当目标确认为 inactive 后代时按单槽排队；发给运行中成员不排队。空数组关闭。'),
-  workflowTools: z.array(z.string()).default(['workflow']).description('按独占处理的扇出工具名。'),
-  workflowConcurrency: z.natural().default(1).description('允许同时运行的 workflow 数。'),
+  workflowTools: z.array(z.string()).default(['workflow']).description('按独占处理的扇出工具名。仅对仍有 workflow 工具的旧版 DSH 生效；DSH 0.3.0-rc.4 起已移除 workflow，保留默认值只为兼容旧宿主。'),
+  workflowConcurrency: z.natural().default(1).description('允许同时运行的 workflow 数（仅旧版 DSH 的 workflow 工具存在时生效）。'),
   nestedPolicy: z
     .union([z.const('deny'), z.const('queue')])
     .default('deny')
@@ -487,7 +487,7 @@ export function apply(ctx: Context, rawConfig: unknown = {}): void {
           name: 'subagent_queue_status',
           description:
             'Inspect the subagent-queue gate: configured capacity (and where it came from), currently ' +
-            'active subagents, in-flight delegation calls, queued waiters, workflow occupancy, and ' +
+            'active subagents, in-flight delegation calls, queued waiters, legacy workflow occupancy (older DSH only), and ' +
             'cumulative counters. Use it when delegations seem to stall or when you need to know how ' +
             'many concurrent subagents this host allows.',
           parameters: {},

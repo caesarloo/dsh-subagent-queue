@@ -14,6 +14,8 @@ DSH 的子代理上限是硬闸：超过 `maxActiveSubagents` 时新建 activati
 **等待**而不是失败；名额按 `subagent/start` / `subagent/end` 生命周期事件归还；
 `workflow` 这类一次扇出多个子代理的工具按**独占**处理。
 
+> 注：`workflow` 与 `ralph` 工具自 DSH **0.3.0-rc.4** 起已被移除（见 0.4.0 安装包内升级指南 `v0.3.0-rc.3/workflow-ralph-removal`）。`workflowTools` / `workflowConcurrency` 配置与独占逻辑**保留**，只为兼容仍在使用旧版 DSH、宿主还提供 `workflow` 工具的部署；在 0.4.x 上这些选项没有对象，状态里的 `workflow` 计数恒为 0。
+
 > **为什么不是 `tools/pre-execute`**（0.1.3 修正）：宿主 agent loop 的并行调度器是单车道——
 > 它先 `await startCall`（内含 `await prepare` = pre-execute），再 `await commitReady`
 > （才发 `tools/post-execute`/`tools/result`）。在 pre-execute 排队会阻塞 `prepare`，让
@@ -45,7 +47,7 @@ subagent/start … subagent/end  归还名额 → 放行下一个等待者
 | `pending` | 已放行、尚未收到 `tools/result` 的委派调用 | 防止并发的放行抢同一个名额 |
 | `graceHolds` | 工具结束后保留 `graceMs` | 给迟到的 `subagent/start` 事件留时间，避免瞬时超额 |
 
-`workflow` 例外：它会一次扇出多个子代理，无法从外部按槽计数，因此按
+`workflow` 例外（仅旧版 DSH 仍有 workflow 工具时）：它会一次扇出多个子代理，无法从外部按槽计数，因此按
 `workflowConcurrency`（默认 1）**独占**——运行期间不再放行任何其它委派。
 
 ### 唤醒 inactive 团队成员（0.2.0 起）
@@ -129,8 +131,8 @@ patch 层的 `config` 热生效；插件**代码**改动不会热重载，需要
 | `fallbackCapacity` | `8` | 自动读取失败时的保守名额 |
 | `watchTools` | `[subagent, subagent_fork]` | 按单槽排队处理的工具名 |
 | `resumeTools` | `[send_message]` | 可能冷恢复 inactive 子代理的工具名；只在目标确认为 inactive 后代时按单槽排队（空数组关闭） |
-| `workflowTools` | `[workflow]` | 按独占处理的工具名 |
-| `workflowConcurrency` | `1` | 允许同时运行的 workflow 数 |
+| `workflowTools` | `[workflow]` | 按独占处理的工具名（仅旧版 DSH 的 workflow 工具；0.4.x 上无对象） |
+| `workflowConcurrency` | `1` | 允许同时运行的 workflow 数（仅旧版 DSH） |
 | `nestedPolicy` | `deny` | 嵌套委派（depth>0）无空位时：`deny` 立即拒绝不排队（防死锁）／`queue` 照常排队（有死锁风险） |
 | `queueTimeoutMs` | `600000` | 排队超时（0 = 不超时），默认 10 分钟 |
 | `onTimeout` | `deny` | 超时策略：`deny` 拒绝 / `allow` 放行（可能超额） |
@@ -165,7 +167,7 @@ capacity=8(subagents.config) active=2 pending=0 workflow=0 queued=1 over=0
 2. **计数是近似而不是服务端计数**：`subagent/start` 事件与工具调用结束之间存在毫秒级
    窗口，用 `graceMs` 保守补偿；`pending` 与 `activeChildren` 对同一子代理存在**双计窗口**，
    因此有效并发可能略低于 `capacity`（不会高于）；最终兜底仍是服务端硬闸。
-3. **workflow 只能粗粒度独占**：脚本内部的并发由脚本自身决定，插件无法按子代理槽拆解。
+3. **workflow 只能粗粒度独占**（仅旧版 DSH 的 workflow 工具）：脚本内部的并发由脚本自身决定，插件无法按子代理槽拆解。
 4. **嵌套委派默认直接拒绝而非等待**：`nestedPolicy: deny` 下，多级委派在池满时立即失败并说明原因——这是有意的死锁防护，不是缺陷；确知无互等时可设 `queue`。
 5. **外部 provider 的子代理**同样会发 `subagent/start|end`，纳入计数；若某后端不发
    生命周期事件，只能按 `pending`（工具调用期间）计数——检测到漂移会告警；丢失 `end` 的

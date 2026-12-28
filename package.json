@@ -1,7 +1,7 @@
 {
   "name": "@caesarloo/dsh-subagent-queue",
-  "version": "0.2.1",
-  "description": "Queue-based concurrency gate for DSH subagent delegation: a host-layer tools/execute plugin that admits subagent/fork/workflow calls and send_message wake-ups of inactive teammates through a FIFO queue instead of failing at the hard child limit, tracks subagent/start|end lifecycle to release slots, serializes workflow runs, refuses nested delegation without waiting (deadlock guard), and reports stuck-slot drift.",
+  "version": "0.2.2",
+  "description": "Queue-based concurrency gate for DSH subagent delegation: a host-layer tools/execute plugin that admits subagent/fork calls (and legacy workflow calls on older DSH that still ship the workflow tool) and send_message wake-ups of inactive teammates through a FIFO queue instead of failing at the hard child limit, tracks subagent/start|end lifecycle to release slots, serializes legacy workflow runs on those older hosts, refuses nested delegation without waiting (deadlock guard), and reports stuck-slot drift.",
   "keywords": [
     "dsh",
     "deepseek-harness",
@@ -25,7 +25,7 @@
     "access": "public"
   },
   "engines": {
-    "dsh": ">=0.2.0-rc.2 <0.4.0"
+    "dsh": ">=0.2.0-rc.2 <0.5.0"
   },
   "type": "module",
   "main": "./dist/index.js",

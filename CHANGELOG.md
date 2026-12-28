@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## [0.2.2] — 2026-12-28
+
+**放宽 DSH 兼容上界覆盖 0.4.0 线；清理 workflow 过时文案（patch）。**
+
+- 兼容声明：`engines.dsh` 由 `>=0.2.0-rc.2 <0.4.0` 放宽为 `>=0.2.0-rc.2 <0.5.0`。依据（2026-12-28，DSH 0.4.0-rc.1）：`tools/execute`、`tools/post-execute`、`tools/result`、`subagent/start`、`subagent/end` 的事件签名与 payload（`runId`、`parentSessionId` 等）一致；`subagents` 服务的 `maxActiveSubagents` / `rootOf` / `resolveName` / `listDescendants` 仍在；在 0.4.0-rc.1 上实测 `subagent_queue_status` 可调用（返回 capacity=8、来源 subagents.config）。0.4.0 的破坏性变更未命中本插件。
+- 文档/配置说明：`workflow` 与 `ralph` 工具自 DSH **0.3.0-rc.4** 起已移除（升级指南 `v0.3.0-rc.3/workflow-ralph-removal`）。`workflowTools` / `workflowConcurrency` 配置与独占逻辑保留，以兼容仍在使用旧版 DSH 的部署；在 0.4.x 上这些选项没有对象、`workflow` 计数恒为 0。同步更新 `package.json` 描述、配置说明、`subagent_queue_status` 工具描述与 README（含已知边界第 3 条）。
+- 不改排队行为与测试；版本号 0.2.1 → 0.2.2（声明修正＋文案清理，patch）。
+
 ## [0.2.1] — 2026-12-21
 
 **补插件目录的中英文显示元数据（patch）。**
