@@ -1,5 +1,12 @@
 # CHANGELOG
 
+## [0.2.3] — 2026-12-29
+
+**补齐 `peerDependencies` 的 DSH 0.3／0.4 兼容范围（patch）。**
+
+- 兼容声明：`peerDependencies` 中的 `@deepseek-ai/dsh-tools` 由 `^0.2.0-rc.2` 改为 `^0.2.0-rc.2 || ^0.3.0-rc.1 || ^0.4.0-rc.2`，保留 0.2 线并补上 0.3、0.4，与 `engines.dsh`（`>=0.2.0-rc.2 <0.5.0`）覆盖的宿主线一致。按 0.x 的 SemVer，原来的 `^0.2.0-rc.2` 只覆盖 0.2 线；当前 DSH 因 `engines.dsh` 存在而忽略 peer，若将来移除 `engines.dsh`，原范围会把 0.3／0.4 宿主误判为不兼容。
+- 不改业务代码、不改 `engines.dsh`、不改排队行为与测试；版本号 0.2.2 → 0.2.3（依赖声明补充，patch）。
+
 ## [0.2.2] — 2026-12-28
 
 **放宽 DSH 兼容上界覆盖 0.4.0 线；清理 workflow 过时文案（patch）。**

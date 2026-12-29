@@ -89,6 +89,8 @@ subagent/start … subagent/end  归还名额 → 放行下一个等待者
 
 ## 安装
 
+> DSH 版本兼容：`engines.dsh` 声明 `>=0.2.0-rc.2 <0.5.0`，`peerDependencies` 的 `@deepseek-ai/dsh-tools` 同步声明为 `^0.2.0-rc.2 || ^0.3.0-rc.1 || ^0.4.0-rc.2`，两者都覆盖 0.2、0.3、0.4 三条宿主线（2026-12-29 补 peer 范围）。
+
 ### 方式 A：从 npm 安装（推荐）
 
 ```bash
